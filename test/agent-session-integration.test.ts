@@ -234,6 +234,39 @@ describe("AgentSession integration with realtry", () => {
 		);
 	});
 
+	it("recovers from TLS disconnects and thrown OAuth transport failures without polluting context", async () => {
+		const tlsDisconnect = "Client network socket disconnected before secure TLS connection was established";
+		const oauthDisconnect = `OAuth refresh failed for realagy2: ${tlsDisconnect}`;
+		const { session, sessionManager, seenContexts, events, getCallCount } = await createHarness(
+			{ maxRetries: 2 },
+			(call) => {
+				if (call === 1) {
+					return immediateMessageStream(
+						makeReply({ content: [], stopReason: "error", errorMessage: tlsDisconnect }),
+					);
+				}
+				if (call === 2) throw new Error(oauthDisconnect);
+				return immediateMessageStream(makeReply({ content: [{ type: "text", text: "Recovered after TLS disconnect" }] }));
+			},
+		);
+
+		await session.prompt("Say hi");
+
+		assert.equal(getCallCount(), 3);
+		assertNoInjectedMessages(sessionManager, seenContexts);
+		for (const ctx of seenContexts) {
+			assert.deepEqual(ctx.messages.filter((m) => m.role !== "system").map((m) => m.role), ["user"]);
+		}
+		const retryStarts = events.filter((e) => e.type === "auto_retry_start");
+		assert.deepEqual(retryStarts.map((e) => e.errorMessage), [tlsDisconnect, oauthDisconnect]);
+		const retryEnds = events.filter((e) => e.type === "auto_retry_end");
+		assert.equal(retryEnds.length, 1);
+		assert.equal(retryEnds[0]?.success, true);
+		const projected = sessionManager.buildSessionProjection().messages.filter((m) => m.role !== "system");
+		assert.deepEqual(projected.map((m) => m.role), ["user", "assistant"]);
+		assert.equal((projected.at(-1) as AssistantMessage).stopReason, "stop");
+	});
+
 	it("never retries 5-hour or weekly quota errors", async () => {
 		for (const quotaMsg of [
 			"429 Too Many Requests: You have exceeded your 5-hour usage limit.",

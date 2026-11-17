@@ -57,6 +57,58 @@ describe("classifier", () => {
 		}
 	});
 
+	it("retries TLS handshake disconnects without an error code, including OAuth wrappers", () => {
+		const tlsDisconnect = "Client network socket disconnected before secure TLS connection was established";
+		for (const errorMessage of [
+			tlsDisconnect,
+			`OAuth refresh failed for realagy2: ${tlsDisconnect}`,
+			"Error: Client network socket disconnected before secure TLS connection was established",
+			"Socket disconnected",
+			"connection disconnected",
+		]) {
+			assert.deepEqual(
+				classifyAssistantOutcome(makeAssistant({ content: [], stopReason: "error", errorMessage }), DEFAULT_SETTINGS),
+				{ retryable: true, kind: "network_or_provider", description: errorMessage },
+				errorMessage,
+			);
+		}
+	});
+
+	it("keeps permanent TLS/auth errors, disabled retry, and user aborts terminal", () => {
+		const tlsDisconnect = "Client network socket disconnected before secure TLS connection was established";
+		for (const errorMessage of [
+			"TLS handshake failed",
+			"OAuth refresh failed for realagy2: invalid_grant",
+			...[
+				"SELF_SIGNED_CERT_IN_CHAIN",
+				"UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+				"CERT_HAS_EXPIRED",
+				"401 Unauthorized",
+				"invalid_grant",
+			].map((cause) => `${tlsDisconnect}: ${cause}`),
+		]) {
+			assert.deepEqual(
+				classifyAssistantOutcome(makeAssistant({ content: [], stopReason: "error", errorMessage }), DEFAULT_SETTINGS),
+				{ retryable: false, reason: "non_retryable" },
+				errorMessage,
+			);
+		}
+		assert.deepEqual(
+			classifyAssistantOutcome(
+				makeAssistant({ content: [], stopReason: "aborted", errorMessage: tlsDisconnect }),
+				DEFAULT_SETTINGS,
+			),
+			{ retryable: false, reason: "aborted" },
+		);
+		assert.deepEqual(
+			classifyAssistantOutcome(
+				makeAssistant({ content: [], stopReason: "error", errorMessage: tlsDisconnect }),
+				{ ...DEFAULT_SETTINGS, enabled: false },
+			),
+			{ retryable: false, reason: "disabled" },
+		);
+	});
+
 	it("classifies realtry stall timeouts as stream_timeout", () => {
 		const result = classifyAssistantOutcome(
 			makeAssistant({

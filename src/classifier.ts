@@ -106,6 +106,9 @@ const EXTRA_NETWORK_OR_INCOMPLETE_ERROR_PATTERNS: readonly RegExp[] = [
 	/\b(?:ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|EPIPE|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|ENETDOWN|EPROTO)\b/i,
 	/\b(?:UND_ERR_SOCKET|UND_ERR_ABORTED|ERR_HTTP2_STREAM_CANCEL|ERR_HTTP2_GOAWAY_SESSION|ERR_HTTP2_ERROR|ERR_STREAM_PREMATURE_CLOSE)\b/i,
 	/\b(?:fetch failed|network[\s_-]*error|connection[\s_-]*(?:error|refused|reset|closed|lost|terminated|aborted)|socket hang up|socket[\s_-]*closed|other side closed|premature[\s_-]*close)\b/i,
+	// Node's pre-handshake TLS disconnect can lose its ECONNRESET code in provider/OAuth wrappers:
+	// "Client network socket disconnected before secure TLS connection was established".
+	/\b(?:socket|connection)[\s_-]*disconnected\b/i,
 	/\b(?:unexpected end of (?:file|json|input)|unexpected EOF|incomplete[\s_-]*(?:response|stream|chunk)|stream[\s_-]*(?:ended|closed|aborted|reset|interrupted|disconnected)|ended without a (?:stop|finish) reason|cut short)\b/i,
 	/\b(?:timed?[\s_-]*out|timeout|deadline[\s_-]*exceeded)\b/i,
 	/\b(?:MODEL_CAPACITY_EXHAUSTED|overloaded|server_busy|temporarily unavailable|service unavailable|bad gateway|gateway timeout|throttl(?:e|ed|ing)|api_error|upstream[\s_-]*(?:error|connect|request failed)|provider returned (?:an )?error)\b/i,
