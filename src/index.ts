@@ -87,6 +87,9 @@ export function formatSettingsSummary(
 		if (snapshot.lastError) {
 			lines.push(`  last retry reason:  ${snapshot.lastError}`);
 		}
+		if (snapshot.suppressedSocketCrashes > 0) {
+			lines.push(`  prevented crashes:  ${snapshot.suppressedSocketCrashes} (socket hang up)`);
+		}
 	}
 	return lines.join("\n");
 }
@@ -418,3 +421,12 @@ export {
 } from "./settings.ts";
 export { invokeStreamWithWatchdog } from "./stream-watchdog.ts";
 export { isAbortedToolResult, planUnconditionalRetryOmissions, prepareSessionForUnconditionalRetry } from "./tail.ts";
+export {
+	createSocketCrashGuard,
+	getProcessSocketCrashGuard,
+	isTransientSocketCrashError,
+	registerSocketCrashGuardOwner,
+	type GuardedProcessEvent,
+	type SocketCrashGuard,
+	type SocketCrashGuardOwner,
+} from "./crash-guard.ts";

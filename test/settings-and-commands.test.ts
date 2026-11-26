@@ -120,11 +120,14 @@ describe("commands and nested argument completions", () => {
 		const settingsFile = join(dir, "realtry.json");
 		const prevEnv = process.env.REALTRY_SETTINGS_PATH;
 		process.env.REALTRY_SETTINGS_PATH = settingsFile;
+		const shutdownHandlers: Array<() => Promise<void> | void> = [];
 
 		try {
 			const commands = new Map<string, Omit<RegisteredCommand, "name">>();
 			const mockPi = {
-				on() {},
+				on(event: string, handler: () => Promise<void> | void) {
+					if (event === "session_shutdown") shutdownHandlers.push(handler);
+				},
 				registerCommand(name: string, options: Omit<RegisteredCommand, "name">) {
 					commands.set(name, options);
 				},
@@ -160,6 +163,9 @@ describe("commands and nested argument completions", () => {
 			assert.equal(notifications[0]?.level, "warning");
 			assert.match(notifications[0]!.text, /never injects prompts/);
 		} finally {
+			for (const shutdown of shutdownHandlers) {
+				await shutdown();
+			}
 			if (prevEnv === undefined) delete process.env.REALTRY_SETTINGS_PATH;
 			else process.env.REALTRY_SETTINGS_PATH = prevEnv;
 			rmSync(dir, { recursive: true, force: true });

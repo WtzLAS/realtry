@@ -74,6 +74,39 @@ describe("classifier", () => {
 		}
 	});
 
+	it("retries Socket is closed and Socket hung up errors, including prefixed wrappers", () => {
+		for (const errorMessage of [
+			"Error: Socket is closed",
+			"Socket is closed",
+			"OAuth refresh failed for realagy2: Error: Socket is closed",
+			"Socket was closed",
+			"Socket hung up",
+			"Error: Socket hung up",
+			"Error: socket hang up",
+			"connection is closed",
+		]) {
+			assert.deepEqual(
+				classifyAssistantOutcome(makeAssistant({ content: [], stopReason: "error", errorMessage }), DEFAULT_SETTINGS),
+				{ retryable: true, kind: "network_or_provider", description: errorMessage },
+				errorMessage,
+			);
+		}
+		assert.deepEqual(
+			classifyAssistantOutcome(
+				makeAssistant({ content: [], stopReason: "error", errorMessage: "Error: Socket is closed: 401 Unauthorized" }),
+				DEFAULT_SETTINGS,
+			),
+			{ retryable: false, reason: "non_retryable" },
+		);
+		assert.deepEqual(
+			classifyAssistantOutcome(
+				makeAssistant({ content: [], stopReason: "aborted", errorMessage: "Error: Socket is closed" }),
+				DEFAULT_SETTINGS,
+			),
+			{ retryable: false, reason: "aborted" },
+		);
+	});
+
 	it("keeps permanent TLS/auth errors, disabled retry, and user aborts terminal", () => {
 		const tlsDisconnect = "Client network socket disconnected before secure TLS connection was established";
 		for (const errorMessage of [

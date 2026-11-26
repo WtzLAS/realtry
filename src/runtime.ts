@@ -22,6 +22,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { computeBackoffDecision } from "./backoff.ts";
 import { classifyAssistantOutcome, type ModelLimits } from "./classifier.ts";
+import { formatTransientSocketError, registerSocketCrashGuardOwner } from "./crash-guard.ts";
 import { formatRemainingTimeout, type RealtrySettings } from "./settings.ts";
 import { invokeStreamWithWatchdog } from "./stream-watchdog.ts";
 import { prepareSessionForUnconditionalRetry } from "./tail.ts";
@@ -120,6 +121,7 @@ export interface RealtrySessionSnapshot {
 	firstFailureAt: number | undefined;
 	lastError: string | undefined;
 	totalRetriesInSession: number;
+	suppressedSocketCrashes: number;
 }
 
 type BackoffWaitOutcome = "ready" | "woken" | "cancelled";
@@ -140,18 +142,59 @@ const { sessionControllers, sessionByManager } = globalState;
 export class RealtryBridge {
 	private readonly getSettingsFn: () => RealtrySettings;
 	private readonly controllers = new Set<RealtrySessionController>();
+	private suppressedSocketCrashes = 0;
+	private lastSocketCrashNotifyAt = 0;
+	private hadAttachedSession = false;
+	private unregisterCrashGuard: (() => void) | undefined;
 
 	constructor(getSettings: () => RealtrySettings) {
 		this.getSettingsFn = getSettings;
 		ensureAgentSessionPrototypePatched();
+		this.ensureCrashGuardRegistered();
 	}
 
 	getSettings(): RealtrySettings {
 		return this.getSettingsFn();
 	}
 
+	getSuppressedSocketCrashes(): number {
+		return this.suppressedSocketCrashes;
+	}
+
+	private ensureCrashGuardRegistered(): void {
+		if (this.unregisterCrashGuard) return;
+		this.unregisterCrashGuard = registerSocketCrashGuardOwner({
+			isEnabled: () => this.getSettings().enabled,
+			onSuppressed: (error) => this.handleSuppressedSocketCrash(error),
+		});
+	}
+
+	private releaseCrashGuard(): void {
+		const release = this.unregisterCrashGuard;
+		this.unregisterCrashGuard = undefined;
+		release?.();
+	}
+
+	private handleSuppressedSocketCrash(error: unknown): void {
+		this.suppressedSocketCrashes++;
+		const now = Date.now();
+		if (now - this.lastSocketCrashNotifyAt < 5_000) {
+			return;
+		}
+		this.lastSocketCrashNotifyAt = now;
+		const summary = formatTransientSocketError(error);
+		const timer = setTimeout(() => {
+			for (const controller of this.controllers) {
+				controller.notifyTransientWarning(`realtry: prevented uncaught "${summary}" crash`);
+			}
+		}, 0);
+		timer.unref?.();
+	}
+
 	attachSession(session: AgentSession): RealtrySessionController {
 		sessionByManager.set(session.sessionManager, session);
+		this.hadAttachedSession = true;
+		this.ensureCrashGuardRegistered();
 		const existing = sessionControllers.get(session);
 		if (existing && existing.bridge === this && !existing.isDisposed()) {
 			existing.rebindHooks();
@@ -178,6 +221,9 @@ export class RealtryBridge {
 
 	removeController(controller: RealtrySessionController): void {
 		this.controllers.delete(controller);
+		if (this.hadAttachedSession && this.controllers.size === 0) {
+			this.releaseCrashGuard();
+		}
 	}
 
 	refreshFooters(): void {
@@ -191,6 +237,7 @@ export class RealtryBridge {
 			controller.dispose();
 		}
 		this.controllers.clear();
+		this.releaseCrashGuard();
 	}
 }
 
@@ -245,6 +292,7 @@ export class RealtrySessionController {
 			firstFailureAt: this.firstFailureAt,
 			lastError: this.lastError,
 			totalRetriesInSession: this.totalRetriesInSession,
+			suppressedSocketCrashes: this.bridge.getSuppressedSocketCrashes(),
 		};
 	}
 
@@ -267,6 +315,17 @@ export class RealtrySessionController {
 			// Context not bound yet (e.g. non-UI print/JSON session)
 		}
 		return undefined;
+	}
+
+	notifyTransientWarning(message: string): void {
+		if (this.disposed) return;
+		const ui = this.resolveUi();
+		if (!ui || typeof ui.notify !== "function") return;
+		try {
+			ui.notify(message, "warning");
+		} catch {
+			// Never let a UI notification throw back into a timer or error path.
+		}
 	}
 
 	computeFooterStatusText(now = Date.now()): string | undefined {

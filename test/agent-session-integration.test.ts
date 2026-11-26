@@ -267,6 +267,45 @@ describe("AgentSession integration with realtry", () => {
 		assert.equal((projected.at(-1) as AssistantMessage).stopReason, "stop");
 	});
 
+	it("recovers from Error: Socket is closed and Socket hung up without polluting context", async () => {
+		const { session, sessionManager, seenContexts, events, getCallCount } = await createHarness(
+			{ maxRetries: 3 },
+			(call) => {
+				if (call === 1) {
+					return immediateMessageStream(
+						makeReply({ content: [], stopReason: "error", errorMessage: "Error: Socket is closed" }),
+					);
+				}
+				if (call === 2) {
+					return immediateMessageStream(
+						makeReply({ content: [], stopReason: "error", errorMessage: "Socket is closed" }),
+					);
+				}
+				if (call === 3) {
+					return immediateMessageStream(
+						makeReply({ content: [], stopReason: "error", errorMessage: "Socket hung up" }),
+					);
+				}
+				return immediateMessageStream(
+					makeReply({ content: [{ type: "text", text: "Recovered after socket closed" }] }),
+				);
+			},
+		);
+
+		await session.prompt("Say hi");
+
+		assert.equal(getCallCount(), 4);
+		assertNoInjectedMessages(sessionManager, seenContexts);
+		const retryStarts = events.filter((e) => e.type === "auto_retry_start");
+		assert.deepEqual(
+			retryStarts.map((e) => e.errorMessage),
+			["Error: Socket is closed", "Socket is closed", "Socket hung up"],
+		);
+		const retryEnds = events.filter((e) => e.type === "auto_retry_end");
+		assert.equal(retryEnds.length, 1);
+		assert.equal(retryEnds[0]?.success, true);
+	});
+
 	it("never retries 5-hour or weekly quota errors", async () => {
 		for (const quotaMsg of [
 			"429 Too Many Requests: You have exceeded your 5-hour usage limit.",
