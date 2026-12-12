@@ -358,6 +358,23 @@ describe("backoff", () => {
 		assert.deepEqual(d3, { allow: false, reason: "retry_window_expired" });
 	});
 
+	it("counts the full retry window after the backoff reaches its cap", () => {
+		const settings = { ...DEFAULT_SETTINGS, baseDelayMs: 1_000, maxDelayMs: 1_000 };
+		const input = { attempt: 1, firstFailureAt: 0, now: 0 };
+		assert.deepEqual(computeBackoffDecision(input, settings), {
+			allow: true, attempt: 1, maxAttempts: 43_200, delayMs: 1_000,
+		});
+
+		// A half-second first step leaves a clamped half-second final step.
+		assert.deepEqual(computeBackoffDecision(input, { ...settings, baseDelayMs: 500 }), {
+			allow: true, attempt: 1, maxAttempts: 43_201, delayMs: 500,
+		});
+	});
+
+	it("keeps a zero base delay even after the exponent overflows", () => {
+		assert.equal(rawBackoffDelayMs(1_025, { baseDelayMs: 0, maxDelayMs: 30_000 }), 0);
+	});
+
 	it("supports disabling max retry limits completely (maxRetries=0 and maxRetryDurationMs=0)", () => {
 		const unlimitedSettings = {
 			baseDelayMs: 1_000,

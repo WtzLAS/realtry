@@ -2,7 +2,6 @@ import {
 	createAssistantMessageEventStream,
 	type Api,
 	type AssistantMessage,
-	type AssistantMessageEvent,
 	type AssistantMessageEventStream,
 	type Context,
 	type Model,
@@ -28,19 +27,15 @@ export interface StreamWatchdogOptions {
 	onDeadlineChange?: (deadlineAt: number | undefined) => void;
 }
 
-function buildStallErrorMessage(
+function buildStreamError(
 	model: Model<Api>,
 	partial: AssistantMessage | undefined,
-	stallTimeoutMs: number,
+	stopReason: "error" | "aborted",
+	errorMessage: string,
 ): AssistantMessage {
-	const label = formatDurationMs(stallTimeoutMs, "0ms");
-	const errorMessage = `Stream stalled: no response activity for ${label} (realtry timeout)`;
 	if (partial) {
-		return {
-			...partial,
-			stopReason: "error",
-			errorMessage,
-		};
+		// Pi's partial is live. A late provider update must not change a settled attempt.
+		return { ...structuredClone(partial), stopReason, errorMessage };
 	}
 	return {
 		role: "assistant",
@@ -52,7 +47,7 @@ function buildStallErrorMessage(
 			...EMPTY_USAGE,
 			cost: { ...EMPTY_USAGE.cost },
 		},
-		stopReason: "error",
+		stopReason,
 		errorMessage,
 		timestamp: Date.now(),
 	};
@@ -67,176 +62,109 @@ function buildStallErrorMessage(
  *    aborted by the user, only the child request signal is aborted and the stream resolves
  *    immediately with `stopReason: "error"` so `realtry` can omit and retry cleanly.
  */
-export function invokeStreamWithWatchdog(
+export function invokeStreamWithWatchdog<TContext extends Context>(
 	invoke: (
 		model: Model<Api>,
-		context: Context,
+		context: TContext,
 		options?: ModelsSimpleStreamOptions,
 	) => AssistantMessageEventStream | Promise<AssistantMessageEventStream>,
 	model: Model<Api>,
-	context: Context,
+	context: TContext,
 	options: ModelsSimpleStreamOptions | undefined,
 	watchdog: StreamWatchdogOptions,
 ): AssistantMessageEventStream {
 	const callerSignal = options?.signal;
-	const suppressProviderRetries = watchdog.suppressProviderRetries !== false;
-	const stallTimeoutMs = watchdog.stallTimeoutMs;
-
-	if (stallTimeoutMs <= 0) {
-		watchdog.onDeadlineChange?.(undefined);
-		const patchedOptions: ModelsSimpleStreamOptions = {
-			...options,
-			...(suppressProviderRetries ? { maxRetries: 0 } : {}),
-		};
-		const maybePromise = invoke(model, context, patchedOptions);
-		if (!(maybePromise instanceof Promise)) {
-			return maybePromise;
-		}
-		const bridge = createAssistantMessageEventStream();
-		void (async () => {
-			try {
-				const inner = await maybePromise;
-				for await (const event of inner) {
-					bridge.push(event);
-				}
-				bridge.end(await inner.result());
-			} catch (error) {
-				const failed = buildStallErrorMessage(model, undefined, 0);
-				failed.stopReason = callerSignal?.aborted ? "aborted" : "error";
-				failed.errorMessage = error instanceof Error ? error.message : String(error);
-				bridge.push({ type: "error", reason: failed.stopReason, error: failed });
-				bridge.end(failed);
-			}
-		})();
-		return bridge;
-	}
-
+	const { stallTimeoutMs, onDeadlineChange } = watchdog;
 	const outerStream = createAssistantMessageEventStream();
-	const stallController = new AbortController();
-	const combinedSignal = callerSignal
-		? AbortSignal.any([callerSignal, stallController.signal])
-		: stallController.signal;
+	const wrappedOptions: ModelsSimpleStreamOptions = {
+		...options,
+		...(watchdog.suppressProviderRetries !== false ? { maxRetries: 0 } : {}),
+	};
 
 	let settled = false;
-	let stalledOut = false;
 	let latestPartial: AssistantMessage | undefined;
 	let timer: ReturnType<typeof setTimeout> | undefined;
 
-	const clearWatchdog = () => {
-		if (timer !== undefined) {
+	// Clean up at the first terminal event, even if the provider never returns.
+	// A late event from this attempt must not clear the next attempt's deadline.
+	const settle = () => {
+		if (settled) return false;
+		settled = true;
+		callerSignal?.removeEventListener("abort", onCallerAbort);
+		if (timer) {
 			clearTimeout(timer);
 			timer = undefined;
+			onDeadlineChange?.(undefined);
 		}
-		watchdog.onDeadlineChange?.(undefined);
+		return true;
 	};
 
-	const finishWithStall = () => {
-		if (settled) return;
-		if (callerSignal?.aborted) return;
-		settled = true;
-		stalledOut = true;
-		clearWatchdog();
-		const errorMsg = buildStallErrorMessage(model, latestPartial, stallTimeoutMs);
-		stallController.abort(new Error(errorMsg.errorMessage));
-		outerStream.push({
-			type: "error",
-			reason: "error",
-			error: errorMsg,
-		});
-		outerStream.end(errorMsg);
+	const fail = (reason: "error" | "aborted", message: string) => {
+		if (!settle()) return;
+		const error = buildStreamError(model, latestPartial, reason, message);
+		outerStream.push({ type: "error", reason, error });
+		outerStream.end(error);
 	};
 
-	const touchActivity = () => {
-		if (settled) return;
-		if (timer !== undefined) {
-			clearTimeout(timer);
-		}
-		timer = setTimeout(finishWithStall, stallTimeoutMs);
-		timer.unref?.();
-		watchdog.onDeadlineChange?.(Date.now() + stallTimeoutMs);
-	};
-
-	const onCallerAbort = () => {
-		clearWatchdog();
-	};
+	const onCallerAbort = () => fail("aborted", "Operation aborted");
+	if (callerSignal?.aborted) {
+		onCallerAbort();
+		return outerStream;
+	}
 	callerSignal?.addEventListener("abort", onCallerAbort, { once: true });
 
-	touchActivity();
+	const touchActivity = () => {
+		if (!timer) return;
+		timer.refresh();
+		onDeadlineChange?.(Date.now() + stallTimeoutMs);
+	};
 
-	const wrappedOptions: ModelsSimpleStreamOptions = {
-		...options,
-		...(suppressProviderRetries ? { maxRetries: 0 } : {}),
-		signal: combinedSignal,
-		onResponse: async (response, responseModel) => {
+	if (stallTimeoutMs > 0) {
+		const stallController = new AbortController();
+		wrappedOptions.signal = callerSignal
+			? AbortSignal.any([callerSignal, stallController.signal])
+			: stallController.signal;
+		wrappedOptions.onResponse = async (response, responseModel) => {
 			touchActivity();
 			await options?.onResponse?.(response, responseModel);
-		},
-		onProviderStreamEvent: async (data, eventModel) => {
+		};
+		wrappedOptions.onProviderStreamEvent = async (data, eventModel) => {
 			touchActivity();
 			await options?.onProviderStreamEvent?.(data, eventModel);
-		},
-	};
+		};
+		// A hung provider may leave this as the only handle keeping a headless run alive.
+		timer = setTimeout(() => {
+			const label = formatDurationMs(stallTimeoutMs, "0ms");
+			const message = `Stream stalled: no response activity for ${label} (realtry timeout)`;
+			fail("error", message);
+			stallController.abort(new Error(message));
+		}, stallTimeoutMs);
+		onDeadlineChange?.(Date.now() + stallTimeoutMs);
+	} else {
+		onDeadlineChange?.(undefined);
+	}
 
 	void (async () => {
 		try {
 			const innerStream = await invoke(model, context, wrappedOptions);
+			if (settled) return;
 			for await (const event of innerStream) {
-				if (settled) break;
-				touchActivity();
-				if ("partial" in event && event.partial) {
-					latestPartial = event.partial;
-				}
-				if (event.type === "error" && stalledOut && !callerSignal?.aborted) {
-					break;
-				}
-				// Guard against provider adapters marking stall-aborted requests as user-aborted
-				if (event.type === "error" && stallController.signal.aborted && !callerSignal?.aborted) {
-					const rewritten = buildStallErrorMessage(model, event.error, stallTimeoutMs);
-					settled = true;
-					clearWatchdog();
-					outerStream.push({ type: "error", reason: "error", error: rewritten });
-					outerStream.end(rewritten);
-					return;
-				}
-				outerStream.push(event as AssistantMessageEvent);
+				if (settled) return;
 				if (event.type === "done" || event.type === "error") {
-					settled = true;
-					clearWatchdog();
+					settle();
+					outerStream.push(event);
 					outerStream.end();
 					return;
 				}
+				latestPartial = event.partial;
+				touchActivity();
+				outerStream.push(event);
 			}
-			if (!settled) {
-				const finalResult = await innerStream.result();
-				if (settled) return;
-				settled = true;
-				clearWatchdog();
-				if (stallController.signal.aborted && !callerSignal?.aborted) {
-					const rewritten = buildStallErrorMessage(model, finalResult, stallTimeoutMs);
-					outerStream.push({ type: "error", reason: "error", error: rewritten });
-					outerStream.end(rewritten);
-					return;
-				}
-				outerStream.end(finalResult);
-			}
-		} catch (error) {
 			if (settled) return;
-			settled = true;
-			clearWatchdog();
-			if (stallController.signal.aborted && !callerSignal?.aborted) {
-				const stallError = buildStallErrorMessage(model, latestPartial, stallTimeoutMs);
-				outerStream.push({ type: "error", reason: "error", error: stallError });
-				outerStream.end(stallError);
-				return;
-			}
-			const fallback = buildStallErrorMessage(model, latestPartial, stallTimeoutMs);
-			fallback.stopReason = callerSignal?.aborted ? "aborted" : "error";
-			fallback.errorMessage = error instanceof Error ? error.message : String(error);
-			outerStream.push({ type: "error", reason: fallback.stopReason, error: fallback });
-			outerStream.end(fallback);
-		} finally {
-			clearWatchdog();
-			callerSignal?.removeEventListener("abort", onCallerAbort);
+			const result = await innerStream.result();
+			if (settle()) outerStream.end(result);
+		} catch (error) {
+			fail("error", error instanceof Error ? error.message : String(error));
 		}
 	})();
 

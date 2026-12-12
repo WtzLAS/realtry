@@ -25,6 +25,7 @@ export function rawBackoffDelayMs(
 	attempt: number,
 	settings: Pick<RealtrySettings, "baseDelayMs" | "maxDelayMs">,
 ): number {
+	if (settings.baseDelayMs === 0) return 0;
 	const exponent = Math.max(0, attempt - 1);
 	const raw = settings.baseDelayMs * 2 ** exponent;
 	const safe = Number.isFinite(raw) && raw <= Number.MAX_SAFE_INTEGER ? Math.round(raw) : Number.MAX_SAFE_INTEGER;
@@ -42,14 +43,13 @@ function countRemainingWindowSteps(
 	settings: Pick<RealtrySettings, "baseDelayMs" | "maxDelayMs">,
 ): number {
 	if (remainingMs <= 0) return 0;
-	if (settings.baseDelayMs === 0 || settings.maxDelayMs === 0) {
-		return Number.POSITIVE_INFINITY;
-	}
 	let left = remainingMs;
 	let steps = 0;
-	for (let step = startAttempt; left > 0 && steps < 10_000; step++) {
-		const delay = Math.min(rawBackoffDelayMs(step, settings), left);
+	for (let step = startAttempt; left > 0; step++) {
+		const delay = rawBackoffDelayMs(step, settings);
 		if (delay <= 0) return Number.POSITIVE_INFINITY;
+		// Once capped, every remaining step has the same cost except the clamped last one.
+		if (delay === settings.maxDelayMs) return steps + Math.ceil(left / delay);
 		steps++;
 		left -= delay;
 	}
@@ -73,19 +73,11 @@ export function computeBackoffDecision(
 	const rawDelay = rawBackoffDelayMs(attempt, settings);
 	const remainingWindowMs =
 		settings.maxRetryDurationMs > 0 ? settings.maxRetryDurationMs - elapsedMs : Number.POSITIVE_INFINITY;
-	const delayMs = Number.isFinite(remainingWindowMs) ? Math.min(rawDelay, Math.max(0, remainingWindowMs)) : rawDelay;
-
-	let maxAttempts: number;
-	if (settings.maxRetries > 0 && settings.maxRetryDurationMs > 0) {
-		const windowMax = attempt - 1 + countRemainingWindowSteps(attempt, remainingWindowMs, settings);
-		maxAttempts = Math.min(settings.maxRetries, windowMax);
-	} else if (settings.maxRetries > 0) {
-		maxAttempts = settings.maxRetries;
-	} else if (settings.maxRetryDurationMs > 0) {
-		maxAttempts = attempt - 1 + countRemainingWindowSteps(attempt, remainingWindowMs, settings);
-	} else {
-		maxAttempts = Number.POSITIVE_INFINITY;
-	}
+	const delayMs = Math.min(rawDelay, remainingWindowMs);
+	const windowMax = settings.maxRetryDurationMs > 0
+		? attempt - 1 + countRemainingWindowSteps(attempt, remainingWindowMs, settings)
+		: Number.POSITIVE_INFINITY;
+	const maxAttempts = settings.maxRetries > 0 ? Math.min(settings.maxRetries, windowMax) : windowMax;
 
 	return {
 		allow: true,

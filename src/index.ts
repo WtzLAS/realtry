@@ -18,7 +18,6 @@ import {
 	settingsPath,
 	type RealtrySettings,
 } from "./settings.ts";
-import { prepareSessionForUnconditionalRetry } from "./tail.ts";
 import { showSettingsScreen } from "./ui.ts";
 
 const SUBCOMMANDS: readonly { name: string; description: string }[] = [
@@ -96,7 +95,7 @@ export function formatSettingsSummary(
 
 /**
  * Nested argument completions for `/realtry`.
- * Remember Pi 1.5.2 passes the full argument text to `getArgumentCompletions`, and returned
+ * Pi passes the full argument text to `getArgumentCompletions`, and returned
  * `value` strings replace the entire argument string.
  */
 export function realtryCommandCompletions(argumentText: string): AutocompleteItem[] | null {
@@ -379,17 +378,6 @@ export default function realtry(pi: ExtensionAPI): Promise<void> {
 			if (controller) {
 				await controller.retryNow(ctx);
 				return;
-			}
-			// Fallback when invoked against a standalone mock context without an AgentSession instance
-			if (
-				ctx.sessionManager &&
-				typeof (ctx.sessionManager as unknown as { appendContextEdit?: unknown }).appendContextEdit === "function"
-			) {
-				const prep = prepareSessionForUnconditionalRetry(ctx.sessionManager as never);
-				if (!prep.canContinue) {
-					notify(ctx, prep.reason ?? "Nothing to retry.", "warning");
-					return;
-				}
 			}
 			notify(ctx, "realtry: no active AgentSession attached to continue.", "error");
 		},

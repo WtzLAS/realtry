@@ -1,6 +1,6 @@
 # realtry
 
-Message-free retry extension for [Pi coding agent](https://github.com/badlogic/pi-mono) (`>= 1.5.2`) that replaces Pi's internal retry mechanism without ever injecting synthetic prompts or error messages into the session.
+Message-free retry extension for [Pi coding agent](https://github.com/earendil-works/pi) (`1.10.x`) that replaces Pi's internal retry mechanism without ever injecting synthetic prompts or error messages into the session.
 
 ## Features
 
@@ -50,5 +50,6 @@ Override the settings path via `REALTRY_SETTINGS_PATH`.
 ## Verification
 
 ```bash
+npm ci
 npm run check
 ```

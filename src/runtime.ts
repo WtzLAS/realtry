@@ -1,13 +1,12 @@
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
+import type { FinishTurn, StreamFn } from "@earendil-works/pi-agent-core";
 import {
 	getCurrentTools,
 	getToolStateChanges,
 	toToolDeclaration,
 	type Api,
 	type AssistantMessage,
-	type AssistantMessageEventStream,
-	type Context,
 	type Model,
 	type ModelsSimpleStreamOptions,
 	type SystemMessage,
@@ -17,8 +16,6 @@ import {
 	type AgentSessionEvent,
 	type ExtensionCommandContext,
 	type ExtensionContext,
-	type ModelRuntime,
-	type SessionManager,
 } from "@earendil-works/pi-coding-agent";
 import { computeBackoffDecision } from "./backoff.ts";
 import { classifyAssistantOutcome, type ModelLimits } from "./classifier.ts";
@@ -31,57 +28,9 @@ export const REALTRY_BRIDGE_SYMBOL = Symbol.for("realtry.bridge.v1");
 const GLOBAL_STATE_SYMBOL = Symbol.for("realtry.globalState.v1");
 const PROTOTYPE_PATCHED_SYMBOL = Symbol.for("realtry.agentSessionPatched.v1");
 const WATCHDOG_APPLIED_SYMBOL = Symbol.for("realtry.watchdogApplied.v1");
-const FINISH_TURN_PATCHED_SYMBOL = Symbol.for("realtry.finishTurnPatched.v1");
-/** Internal shape of Pi 1.5.x `AgentSession` accessed by `realtry`. */
-interface InternalAgentSession {
-	agent: {
-		state: {
-			model: Model<Api> | undefined;
-			thinkingLevel: string;
-			tools: Parameters<typeof toToolDeclaration>[0][];
-			messages: AssistantMessage[] | unknown[];
-		};
-		streamFunction: (
-			model: Model<Api>,
-			context: Context,
-			options?: ModelsSimpleStreamOptions,
-		) => AssistantMessageEventStream | Promise<AssistantMessageEventStream>;
-		finishTurn?: (
-			turn: {
-				message: AssistantMessage;
-				toolResults: unknown[];
-				context: unknown;
-				newMessages: unknown[];
-			},
-			signal?: AbortSignal,
-		) => Promise<{ action: "continue" | "end" } | undefined>;
-		hasQueuedMessages(): boolean;
-		continue(): Promise<void>;
-		abort(): void;
-	};
-	sessionManager: SessionManager;
-	settingsManager: {
-		getCompactionSettings(model?: Model<Api>): {
-			enabled: boolean;
-			reserveTokens: number;
-			keepRecentTokens: number;
-		};
-	};
-	modelRuntime: ModelRuntime;
-	model: Model<Api> | undefined;
-	sessionId: string;
-	isStreaming: boolean;
-	isCompacting: boolean;
-	isIdle: boolean;
-	refreshContext(): void;
-	abort(): Promise<void>;
-	waitForIdle(): Promise<void>;
-	getActiveToolNames(): string[];
 
-	_extensionRunner?: {
-		getCommand(name: string): { handler?: unknown } | undefined;
-		createContext?(): ExtensionContext;
-	};
+/** Pi 1.10.x internals used in addition to the public AgentSession API. */
+interface InternalAgentSession extends Pick<AgentSession, keyof AgentSession> {
 	_isAgentRunActive: boolean;
 	_agentRunAbortRequested: boolean;
 	_isEmittingAgentSettled: boolean;
@@ -91,10 +40,9 @@ interface InternalAgentSession {
 	_baseSystemPromptOptions: Record<string, unknown>;
 	_runSystemPromptOptions: Record<string, unknown> | undefined;
 	_pendingToolNames: Set<string>;
-	_compactionAbortController: AbortController | undefined;
-	_branchSummaryAbortController: AbortController | undefined;
 
-	_emit(event: AgentSessionEvent | Record<string, unknown>): void;
+	_emit(event: AgentSessionEvent): void;
+	_handlePostAgentRun(): Promise<boolean>;
 	_omitRecoveryAttempt(message: AssistantMessage): void;
 	_checkCompaction(message: AssistantMessage, skipAbortedCheck?: boolean): Promise<boolean>;
 	_runBeforeSettleBoundary(): Promise<boolean>;
@@ -102,17 +50,12 @@ interface InternalAgentSession {
 	_flushPendingBashMessages(): void;
 	_flushPendingCustomMessages(): void;
 	_recordSelection(): void;
-	_resolveIdleWaitIfIdle(): void;
 	_modelForMessage?(message: AssistantMessage): Model<Api> | undefined;
 	_getRequiredRequestAuth?(model: Model<Api>, signal?: AbortSignal): Promise<unknown>;
 	_preparePromptAndToolLoadout?(
 		options: Record<string, unknown>,
 		messages?: readonly unknown[],
 	): SystemMessage | undefined;
-	_getSummarizationRequestAuth?(
-		selectedModel: Model<Api>,
-		signal?: AbortSignal,
-	): Promise<unknown>;
 }
 
 export interface RealtrySessionSnapshot {
@@ -264,8 +207,10 @@ export class RealtrySessionController {
 		  }
 		| undefined;
 
-	private rawAgentStreamFn: InternalAgentSession["agent"]["streamFunction"] | undefined;
-	private wrappedAgentStreamFn: InternalAgentSession["agent"]["streamFunction"] | undefined;
+	private rawFinishTurn: FinishTurn | undefined;
+	private wrappedFinishTurn: FinishTurn | undefined;
+	private rawAgentStreamFn: StreamFn | undefined;
+	private wrappedAgentStreamFn: StreamFn | undefined;
 
 	constructor(session: AgentSession, bridge: RealtryBridge) {
 		this.session = session;
@@ -304,9 +249,8 @@ export class RealtrySessionController {
 
 	private resolveUi(): ExtensionContext["ui"] | undefined {
 		if (this.boundUi) return this.boundUi;
-		const internal = this.session as unknown as InternalAgentSession;
 		try {
-			const runnerCtx = internal._extensionRunner?.createContext?.();
+			const runnerCtx = this.session.extensionRunner.createContext();
 			if (runnerCtx?.hasUI && runnerCtx.ui && typeof runnerCtx.ui.setStatus === "function") {
 				this.boundUi = runnerCtx.ui;
 				return runnerCtx.ui;
@@ -409,42 +353,26 @@ export class RealtrySessionController {
 	}
 
 	private ensureAgentFinishTurnPatched(internal: InternalAgentSession): void {
-		const currentFinishTurn = internal.agent.finishTurn as
-			| (InternalAgentSession["agent"]["finishTurn"] & { [FINISH_TURN_PATCHED_SYMBOL]?: boolean })
-			| undefined;
-		if (currentFinishTurn?.[FINISH_TURN_PATCHED_SYMBOL]) {
-			return;
-		}
 		const previousFinishTurn = internal.agent.finishTurn;
-		const wrapped = Object.assign(
-			async (
-				turn: {
-					message: AssistantMessage;
-					toolResults: unknown[];
-					context: unknown;
-					newMessages: unknown[];
-				},
-				signal?: AbortSignal,
-			): Promise<{ action: "continue" | "end" } | undefined> => {
-				const previousDecision = await previousFinishTurn?.(turn, signal);
-				if (this.disposed) return previousDecision;
-				const settings = this.bridge.getSettings();
-				if (
-					settings.enabled &&
-					settings.retryIncomplete &&
-					!signal?.aborted &&
-					turn.message.role === "assistant" &&
-					turn.message.stopReason === "length" &&
-					turn.message.content.some((block) => block.type === "toolCall")
-				) {
-					// Stop agent-loop from sending synthetic truncated-tool error messages to the model;
-					// _handlePostAgentRun will omit both the assistant turn and synthetic toolResults and retry.
-					return { action: "end" };
-				}
-				return previousDecision;
-			},
-			{ [FINISH_TURN_PATCHED_SYMBOL]: true },
-		);
+		if (this.wrappedFinishTurn && previousFinishTurn === this.wrappedFinishTurn) return;
+
+		const wrapped: FinishTurn = async (turn, signal) => {
+			const previousDecision = (await previousFinishTurn?.(turn, signal)) ?? undefined;
+			if (this.disposed || signal?.aborted) return previousDecision;
+			const settings = this.bridge.getSettings();
+			if (
+				settings.enabled &&
+				settings.retryIncomplete &&
+				turn.message.stopReason === "length" &&
+				turn.message.content.some((block) => block.type === "toolCall")
+			) {
+				// End before Pi sends synthetic tool errors; post-run recovery omits the whole batch.
+				return { action: "end" };
+			}
+			return previousDecision;
+		};
+		this.rawFinishTurn = previousFinishTurn;
+		this.wrappedFinishTurn = wrapped;
 		internal.agent.finishTurn = wrapped;
 	}
 
@@ -454,7 +382,7 @@ export class RealtrySessionController {
 		}
 		const baseStreamFn = internal.agent.streamFunction;
 		this.rawAgentStreamFn = baseStreamFn;
-		const wrapped: InternalAgentSession["agent"]["streamFunction"] = (model, context, options) => {
+		const wrapped: StreamFn = (model, context, options) => {
 			if (this.disposed) {
 				return baseStreamFn(model, context, options);
 			}
@@ -743,8 +671,8 @@ export class RealtrySessionController {
 				this.syncFooterStatus();
 				resolve(outcome);
 			};
+			// Backoff is part of the active request, not a background UI timer.
 			const timer = setTimeout(() => finish("ready"), delayMs);
-			timer.unref?.();
 			this.activeBackoff = {
 				cancel: () => finish("cancelled"),
 				wake: () => finish("woken"),
@@ -906,7 +834,7 @@ export class RealtrySessionController {
 		try {
 			await internal.agent.continue();
 			while (!internal._agentRunAbortRequested) {
-				if (await (this.session as unknown as { _handlePostAgentRun(): Promise<boolean> })._handlePostAgentRun()) {
+				if (await internal._handlePostAgentRun()) {
 					if (internal._agentRunAbortRequested) break;
 					await internal.agent.continue();
 					continue;
@@ -942,6 +870,10 @@ export class RealtrySessionController {
 		this.syncFooterStatus();
 
 		const internal = this.session as unknown as InternalAgentSession;
+		// Pi reuses the agent on /reload. Only undo hooks that we still own.
+		if (this.wrappedFinishTurn && internal.agent.finishTurn === this.wrappedFinishTurn) {
+			internal.agent.finishTurn = this.rawFinishTurn;
+		}
 		if (this.rawAgentStreamFn && internal.agent.streamFunction === this.wrappedAgentStreamFn) {
 			internal.agent.streamFunction = this.rawAgentStreamFn;
 		}
@@ -959,10 +891,8 @@ function isRealtryBridge(value: unknown): value is RealtryBridge {
 }
 
 function resolveBridgeFromSession(session: AgentSession): RealtryBridge | undefined {
-	const internal = session as unknown as InternalAgentSession;
-	const command = internal._extensionRunner?.getCommand?.("realtry");
-	const handler = command?.handler as Record<symbol, unknown> | undefined;
-	const candidate = handler?.[REALTRY_BRIDGE_SYMBOL];
+	const handler = session.extensionRunner.getCommand("realtry")?.handler;
+	const candidate: unknown = handler && Reflect.get(handler, REALTRY_BRIDGE_SYMBOL);
 	return isRealtryBridge(candidate) ? candidate : undefined;
 }
 

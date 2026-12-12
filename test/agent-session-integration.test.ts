@@ -441,6 +441,33 @@ describe("AgentSession integration with realtry", () => {
 		);
 	});
 
+	it("still omits truncated tools after extension reload", async () => {
+		const truncated = makeReply({
+			content: [{ type: "toolCall", id: "cut", name: "read", arguments: {} }],
+			stopReason: "length",
+		});
+		const { session, seenContexts } = await createHarness({}, (call) =>
+			immediateMessageStream(call === 1 ? truncated : makeReply({})),
+		);
+
+		await session.reload();
+		await session.prompt("Read a file");
+
+		assert.deepEqual(seenContexts[1]?.messages.filter((m) => m.role !== "system").map((m) => m.role), ["user"]);
+	});
+
+	it("leaves history intact when /retry cannot attach to the session", async () => {
+		const { session } = await createHarness({}, () => assert.fail("unexpected model request"));
+		const detached = SessionManager.inMemory();
+		detached.appendMessage({ role: "user", content: "Hello", timestamp: Date.now() });
+		detached.appendMessage(makeReply({}));
+		const retry = session.extensionRunner.getCommand("retry");
+		assert.ok(retry);
+
+		await retry.handler("", { ...session.extensionRunner.createCommandContext(), sessionManager: detached });
+		assert.equal(detached.getEntries().length, 2, "no context edits without a runnable session");
+	});
+
 	it("retries beyond Pi's 3-attempt cap when maxRetries and maxRetryDurationMs are disabled", async () => {
 		const { session, getCallCount } = await createHarness(
 			{

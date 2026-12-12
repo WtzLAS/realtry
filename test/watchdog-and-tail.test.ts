@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import { describe, it } from "node:test";
 import {
 	createAssistantMessageEventStream,
@@ -48,6 +49,7 @@ function makeAssistantMessage(overrides: Partial<AssistantMessage>): AssistantMe
 
 describe("stream stall watchdog", () => {
 	it("forces maxRetries=0 and terminates hung streams with retryable stall timeout error", async () => {
+		const user = new AbortController();
 		let capturedMaxRetries: number | undefined;
 		let innerAborted = false;
 
@@ -63,13 +65,15 @@ describe("stream stall watchdog", () => {
 			},
 			TEST_MODEL,
 			{ messages: [] },
-			undefined,
+			{ signal: user.signal },
 			{ stallTimeoutMs: 50 },
 		);
 
 		const result = await stream.result();
 		assert.equal(capturedMaxRetries, 0);
 		assert.equal(innerAborted, true);
+		assert.equal(user.signal.aborted, false);
+		assert.equal(getEventListeners(user.signal, "abort").length, 0);
 		assert.equal(result.stopReason, "error");
 		assert.match(result.errorMessage ?? "", /Stream stalled: no response activity for 50ms \(realtry timeout\)/);
 	});
@@ -105,6 +109,68 @@ describe("stream stall watchdog", () => {
 
 		const result = await stream.result();
 		assert.equal(result.stopReason, "stop");
+	});
+
+	it("reports synchronous provider errors even with stall detection off", async () => {
+		const stream = invokeStreamWithWatchdog(
+			() => { throw new Error("fetch failed"); },
+			TEST_MODEL,
+			{ messages: [] },
+			undefined,
+			{ stallTimeoutMs: 0 },
+		);
+
+		const result = await stream.result();
+		assert.equal(result.stopReason, "error");
+		assert.equal(result.errorMessage, "fetch failed");
+	});
+
+	it("does not start a request when the caller already aborted", async () => {
+		let invoked = false;
+		const stream = invokeStreamWithWatchdog(
+			() => {
+				invoked = true;
+				return createAssistantMessageEventStream();
+			},
+			TEST_MODEL,
+			{ messages: [] },
+			{ signal: AbortSignal.abort() },
+			{ stallTimeoutMs: 500 },
+		);
+
+		assert.equal(invoked, false);
+		assert.equal((await stream.result()).stopReason, "aborted");
+	});
+
+	it("settles on Escape even when the provider ignores cancellation", { timeout: 1_000 }, async () => {
+		const user = new AbortController();
+		const inner = createAssistantMessageEventStream();
+		const partial = makeAssistantMessage({ stopReason: "pending" });
+		const deadlines: Array<number | undefined> = [];
+		const stream = invokeStreamWithWatchdog(
+			() => inner,
+			TEST_MODEL,
+			{ messages: [] },
+			{ signal: user.signal },
+			{ stallTimeoutMs: 500, onDeadlineChange: (deadline) => deadlines.push(deadline) },
+		);
+
+		inner.push({ type: "start", partial });
+		const events = [];
+		for await (const event of stream) {
+			events.push(event.type);
+			if (event.type === "start") user.abort();
+		}
+		const result = await stream.result();
+		assert.deepEqual(events, ["start", "error"]);
+		assert.equal(result.stopReason, "aborted");
+		// Even a misbehaving adapter that continues to stream cannot alter the result.
+		partial.content.length = 0;
+		inner.end(partial);
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		assert.deepEqual(result.content, [{ type: "text", text: "ok" }]);
+		assert.equal(deadlines.at(-1), undefined);
+		assert.equal(deadlines.filter((deadline) => deadline === undefined).length, 1);
 	});
 
 	it("preserves stopReason=aborted when caller signal aborts", async () => {

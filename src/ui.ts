@@ -319,9 +319,6 @@ export async function showSettingsScreen(
 			render(width: number) {
 				syncItemDisplays();
 				const body = list.render(width);
-				if (body.length > 0) {
-					body[body.length - 1] = theme.fg("dim", "  Enter/←/→ change · Esc close");
-				}
 				return [
 					truncateToWidth(theme.fg("accent", theme.bold("realtry settings")), width),
 					truncateToWidth(theme.fg("dim", `changes save immediately · ${settingsPath()}`), width),
